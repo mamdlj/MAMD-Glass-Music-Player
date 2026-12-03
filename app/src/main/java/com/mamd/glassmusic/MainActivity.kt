@@ -1,20 +1,23 @@
 package com.mamd.glassmusic
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -22,8 +25,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -32,12 +37,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.delay
 
-private val Green = Color(0xFF1ED760)
-private val Black = Color(0xFF080808)
-private val Panel = Color(0xFF181818)
-private val Muted = Color(0xFFB3B3B3)
+private val Neon = Color(0xFF35F2A0)
+private val Background = Color(0xFF070B12)
+private val Muted = Color(0xFF9AA8B8)
+private val Glass = Color(0xFF121C2A)
 
-data class Track(val uri: Uri, val name: String)
+data class Track(val uri: Uri, val name: String, val artist: String)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -55,15 +60,53 @@ fun MAMDPlayer(player: ExoPlayer) {
     var playing by remember { mutableStateOf(false) }
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
-    var liked by remember { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val added = uris.map { uri ->
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-            val raw = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
-            Track(uri, raw?.takeIf { it.isNotBlank() } ?: "آهنگ بدون نام")
+    var scanMessage by remember { mutableStateOf("برای پیدا کردن آهنگ‌های گوشی، اجازه دسترسی بده") }
+
+    fun scanLibrary() {
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+        if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+            scanMessage = "برای اسکن خودکار باید اجازه دسترسی به موسیقی را بدهی"
+            return
         }
-        tracks = (tracks + added).distinctBy { it.uri }
-        if (current == -1 && tracks.isNotEmpty()) current = 0
+        val found = mutableListOf<Track>()
+        val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST)
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        runCatching {
+            context.contentResolver.query(collection, projection, selection, null, "${MediaStore.Audio.Media.TITLE} ASC")?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idCol)
+                    val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "آهنگ بدون نام"
+                    val artist = cursor.getString(artistCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: "هنرمند ناشناس"
+                    found.add(Track(Uri.withAppendedPath(collection, id.toString()), title, artist))
+                }
+            }
+        }.onFailure { scanMessage = "اسکن موسیقی انجام نشد؛ دوباره تلاش کن" }
+        tracks = found
+        if (current !in tracks.indices) current = if (tracks.isNotEmpty()) 0 else -1
+        scanMessage = if (found.isEmpty()) "هنوز آهنگی در حافظه گوشی پیدا نشد" else "${found.size} آهنگ از گوشی پیدا شد"
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scanLibrary() else scanMessage = "بدون اجازه دسترسی، اسکن خودکار ممکن نیست"
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val imported = uris.map { uri ->
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            Track(uri, uri.lastPathSegment?.substringAfterLast(':') ?: "آهنگ انتخاب‌شده", "فایل انتخاب‌شده")
+        }
+        tracks = (tracks + imported).distinctBy { it.uri }
+        if (current < 0 && tracks.isNotEmpty()) current = 0
+        scanMessage = "${tracks.size} آهنگ در کتابخانه"
+    }
+
+    LaunchedEffect(Unit) {
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+        if (context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) scanLibrary()
+        else permissionLauncher.launch(permission)
     }
     DisposableEffect(player) { onDispose { player.release() } }
     LaunchedEffect(player) {
@@ -71,7 +114,7 @@ fun MAMDPlayer(player: ExoPlayer) {
             position = player.currentPosition.coerceAtLeast(0)
             duration = player.duration.takeIf { it > 0 } ?: 0L
             playing = player.isPlaying
-            delay(350)
+            delay(300)
         }
     }
     fun playTrack(index: Int) {
@@ -82,133 +125,136 @@ fun MAMDPlayer(player: ExoPlayer) {
         player.play()
         playing = true
     }
+
     Column(
-        Modifier.fillMaxSize().background(Black).verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 18.dp)
+        Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF101D2D), Background, Color(0xFF05070C))))
+            .padding(horizontal = 18.dp, vertical = 18.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("MAMD", color = Green, fontSize = 12.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
-                Text("Music player", color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.ExtraBold)
+                Text("MAMD", color = Neon, fontSize = 12.sp, fontWeight = FontWeight.Black, letterSpacing = 4.sp)
+                Text("Music player", color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.ExtraBold)
+                Text("YOUR SOUND. YOUR SPACE.", color = Muted, fontSize = 9.sp, letterSpacing = 2.sp)
             }
-            Surface(color = Color(0xFF242424), shape = CircleShape) {
-                IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) {
-                    Icon(Icons.Default.Add, "افزودن آهنگ", tint = Color.White)
-                }
-            }
-        }
-        Spacer(Modifier.height(22.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            Surface(color = Green, shape = RoundedCornerShape(20.dp)) {
-                Text("همه", color = Color.Black, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 17.dp, vertical = 9.dp))
-            }
-            Surface(color = Color(0xFF242424), shape = RoundedCornerShape(20.dp)) {
-                Text("آهنگ‌های من", color = Color.White, modifier = Modifier.padding(horizontal = 17.dp, vertical = 9.dp))
+            Surface(shape = CircleShape, color = Color(0xFF1C2B3C), modifier = Modifier.border(1.dp, Neon.copy(.35f), CircleShape)) {
+                IconButton(onClick = { scanLibrary() }) { Icon(Icons.Default.Refresh, "اسکن دوباره", tint = Neon) }
             }
         }
-        Spacer(Modifier.height(22.dp))
-        Text("پیشنهاد امروز", color = Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(12.dp))
-        Box(
-            Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(18.dp))
-                .background(Brush.linearGradient(listOf(Color(0xFF245B3A), Color(0xFF102A1C), Color(0xFF161616)))),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.size(174.dp).clip(RoundedCornerShape(18.dp))
-                    .background(Brush.linearGradient(listOf(Green, Color(0xFF087A3A), Color(0xFF06351E)))),
-                    contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.GraphicEq, null, tint = Color.Black, modifier = Modifier.size(92.dp))
-                }
-                Spacer(Modifier.height(15.dp))
-                Text("YOUR MUSIC. YOUR MOMENT.", color = Color.White, fontSize = 12.sp,
-                    fontWeight = FontWeight.Black, letterSpacing = 2.sp)
-            }
-            Text("MAMD • ORIGINAL", color = Color.White.copy(alpha = .8f), fontSize = 10.sp,
-                modifier = Modifier.align(Alignment.BottomStart).padding(14.dp), letterSpacing = 1.5.sp)
-        }
+
         Spacer(Modifier.height(20.dp))
+        Box(
+            Modifier.fillMaxWidth().height(270.dp).shadow(22.dp, RoundedCornerShape(30.dp))
+                .clip(RoundedCornerShape(30.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF1D8065), Color(0xFF173C59), Color(0xFF111827))))
+                .border(1.dp, Color.White.copy(.18f), RoundedCornerShape(30.dp))
+        ) {
+            Box(Modifier.size(210.dp).offset(x = 205.dp, y = (-45).dp).clip(CircleShape).background(Neon.copy(.10f)))
+            Box(Modifier.size(150.dp).offset(x = (-45).dp, y = 165.dp).clip(CircleShape).background(Color(0xFF60A5FA).copy(.13f)))
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier.size(145.dp).graphicsLayer { rotationY = -17f; rotationX = 8f; shadowElevation = 28f }
+                        .shadow(25.dp, RoundedCornerShape(28.dp))
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(Brush.linearGradient(listOf(Color(0xFFB8FFE0), Color(0xFF26C98A), Color(0xFF075A48))))
+                        .border(1.dp, Color.White.copy(.5f), RoundedCornerShape(28.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.GraphicEq, null, tint = Color(0xFF05291F), modifier = Modifier.size(86.dp))
+                }
+                Spacer(Modifier.height(18.dp))
+                Text("SOUND IN 3D", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
+                Text("A PREMIUM LISTENING EXPERIENCE", color = Color.White.copy(.7f), fontSize = 8.sp, letterSpacing = 1.2.sp)
+            }
+            Surface(color = Color.Black.copy(.22f), shape = RoundedCornerShape(50), modifier = Modifier.align(Alignment.BottomStart).padding(15.dp)) {
+                Text("MAMD • ORIGINAL", color = Color.White, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp), letterSpacing = 1.sp)
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+        Surface(color = Glass.copy(.95f), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth().border(1.dp, Color.White.copy(.08f), RoundedCornerShape(24.dp))) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("NOW PLAYING", color = Neon, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        Text(tracks.getOrNull(current)?.name ?: "هنوز آهنگی پخش نشده", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(tracks.getOrNull(current)?.artist ?: "کتابخانه موسیقی گوشی", color = Muted, fontSize = 12.sp)
+                    }
+                    Icon(Icons.Default.Album, null, tint = Neon, modifier = Modifier.size(32.dp))
+                }
+                Spacer(Modifier.height(10.dp))
+                Slider(
+                    value = if (duration > 0) position.toFloat().coerceIn(0f, duration.toFloat()) else 0f,
+                    onValueChange = { position = it.toLong() },
+                    onValueChangeFinished = { player.seekTo(position) },
+                    valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Neon, inactiveTrackColor = Color(0xFF354355))
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(time(position), color = Muted, fontSize = 10.sp)
+                    Text(time(duration), color = Muted, fontSize = 10.sp)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { if (tracks.isNotEmpty()) playTrack((current - 1).mod(tracks.size)) }) { Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(32.dp)) }
+                    Spacer(Modifier.width(22.dp))
+                    Surface(shape = CircleShape, color = Neon, modifier = Modifier.shadow(12.dp, CircleShape)) {
+                        IconButton(onClick = {
+                            if (current < 0 && tracks.isNotEmpty()) playTrack(0)
+                            else if (player.isPlaying) player.pause() else if (current >= 0) player.play()
+                        }, modifier = Modifier.size(62.dp)) {
+                            Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "پخش یا توقف", tint = Color(0xFF06251B), modifier = Modifier.size(36.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(22.dp))
+                    IconButton(onClick = { if (tracks.isNotEmpty()) playTrack((current + 1) % tracks.size) }) { Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(32.dp)) }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("در حال پخش", color = Muted, fontSize = 12.sp)
-                Text(tracks.getOrNull(current)?.name ?: "انتخاب یک آهنگ", color = Color.White,
-                    fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(if (current >= 0) "از کتابخانه گوشی" else "برای شروع، آهنگ اضافه کن", color = Muted, fontSize = 12.sp)
+                Text("کتابخانه موسیقی", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(scanMessage, color = Muted, fontSize = 11.sp)
             }
-            IconButton(onClick = { liked = !liked }) {
-                Icon(if (liked) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "پسندیدن",
-                    tint = if (liked) Green else Muted)
-            }
+            Text("${tracks.size} TRACKS", color = Neon, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) { Icon(Icons.Default.FolderOpen, "انتخاب فایل", tint = Neon) }
         }
-        Slider(
-            value = if (duration > 0) position.toFloat().coerceIn(0f, duration.toFloat()) else 0f,
-            onValueChange = { position = it.toLong() },
-            onValueChangeFinished = { player.seekTo(position) },
-            valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
-            colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Green, inactiveTrackColor = Color(0xFF535353))
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(time(position), color = Muted, fontSize = 10.sp)
-            Text(time(duration), color = Muted, fontSize = 10.sp)
-        }
-        Spacer(Modifier.height(7.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (tracks.isNotEmpty()) playTrack((current - 1).mod(tracks.size)) }) {
-                Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(34.dp))
-            }
-            Spacer(Modifier.width(22.dp))
-            Surface(color = Green, shape = CircleShape) {
-                IconButton(onClick = {
-                    if (current == -1 && tracks.isNotEmpty()) playTrack(0)
-                    else if (player.isPlaying) player.pause() else if (current >= 0) player.play()
-                }, modifier = Modifier.size(64.dp)) {
-                    Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, "پخش یا توقف",
-                        tint = Color.Black, modifier = Modifier.size(38.dp))
-                }
-            }
-            Spacer(Modifier.width(22.dp))
-            IconButton(onClick = { if (tracks.isNotEmpty()) playTrack((current + 1) % tracks.size) }) {
-                Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(34.dp))
-            }
-        }
-        Spacer(Modifier.height(28.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("کتابخانه شما", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            Text("${tracks.size} آهنگ", color = Muted, fontSize = 12.sp)
-            IconButton(onClick = { picker.launch(arrayOf("audio/*")) }) { Icon(Icons.Default.AddCircle, null, tint = Green) }
-        }
+        Spacer(Modifier.height(8.dp))
         if (tracks.isEmpty()) {
-            Surface(color = Panel, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Default.LibraryMusic, null, tint = Muted, modifier = Modifier.size(32.dp))
+            Surface(color = Glass, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.LibraryMusic, null, tint = Neon, modifier = Modifier.size(36.dp))
                     Spacer(Modifier.height(8.dp))
-                    Text("هنوز آهنگی اضافه نکردی", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Text("از دکمه + فایل‌های صوتی گوشی را انتخاب کن", color = Muted, fontSize = 12.sp)
+                    Text("آهنگی پیدا نشد", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("اسکن دوباره را بزن یا فایل صوتی را دستی اضافه کن", color = Muted, fontSize = 11.sp)
                 }
             }
         } else {
-            tracks.forEachIndexed { index, track ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { playTrack(index) }
-                    .padding(vertical = 9.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(48.dp).clip(RoundedCornerShape(7.dp))
-                        .background(Brush.linearGradient(listOf(Green, Color(0xFF14532D)))),
-                        contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.MusicNote, null, tint = Color.Black, modifier = Modifier.size(25.dp))
+            LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                itemsIndexed(tracks, key = { _, track -> track.uri.toString() }) { index, track ->
+                    Surface(
+                        color = if (index == current) Color(0xFF153C34) else Glass,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { playTrack(index) }
+                            .border(1.dp, if (index == current) Neon.copy(.35f) else Color.White.copy(.04f), RoundedCornerShape(16.dp))
+                    ) {
+                        Row(Modifier.padding(11.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(46.dp).clip(RoundedCornerShape(13.dp)).background(Brush.linearGradient(listOf(Neon, Color(0xFF087A67)))), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.MusicNote, null, tint = Color(0xFF05291F), modifier = Modifier.size(25.dp))
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(track.name, color = if (index == current) Neon else Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(track.artist, color = Muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (index == current) Icon(Icons.Default.GraphicEq, null, tint = Neon)
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(track.name, color = if (index == current) Green else Color.White, fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("فایل صوتی محلی", color = Muted, fontSize = 11.sp)
-                    }
-                    if (index == current) Icon(Icons.Default.GraphicEq, null, tint = Green)
-                    else Icon(Icons.Default.MoreHoriz, null, tint = Muted)
                 }
             }
         }
-        Spacer(Modifier.height(20.dp))
-        Text("MAMD Music player  •  نسخه 2", color = Color(0xFF777777), fontSize = 10.sp,
-            modifier = Modifier.align(Alignment.CenterHorizontally))
+        Spacer(Modifier.height(10.dp))
+        Text("MAMD MUSIC PLAYER  •  DESIGNED IN 3D", color = Color(0xFF637386), fontSize = 9.sp, letterSpacing = 1.2.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
     }
 }
 
